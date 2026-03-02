@@ -18,13 +18,38 @@ be persisted in the mapping.  Slack Incoming Webhooks do **not** return a
 and thread replies to them will not be routed back.
 """
 
-import fcntl
 import json
 import logging
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# Platform-aware file locking.
+# fcntl is Unix-only; on Windows we use a no-op fallback because the Slack
+# integration (the only caller) is not supported on Windows anyway.
+if sys.platform != "win32":
+    import fcntl as _fcntl
+    _HAS_FCNTL = True
+else:
+    _fcntl = None  # type: ignore[assignment]
+    _HAS_FCNTL = False
+
+
+def _flock_ex(fd: Any) -> None:
+    if _HAS_FCNTL:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)  # type: ignore[union-attr]
+
+
+def _flock_sh(fd: Any) -> None:
+    if _HAS_FCNTL:
+        _fcntl.flock(fd, _fcntl.LOCK_SH)  # type: ignore[union-attr]
+
+
+def _flock_un(fd: Any) -> None:
+    if _HAS_FCNTL:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)  # type: ignore[union-attr]
 
 from core.paths import get_data_dir
 
@@ -58,7 +83,7 @@ def save_notification_mapping(
 
     try:
         with path.open("a+") as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _flock_ex(fd)
             try:
                 fd.seek(0)
                 raw = fd.read()
@@ -76,7 +101,7 @@ def save_notification_mapping(
                 fd.write(json.dumps(data, ensure_ascii=False, indent=2))
                 fd.flush()
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _flock_un(fd)
     except OSError:
         logger.exception("Failed to save notification mapping for ts=%s", ts)
 
@@ -91,11 +116,11 @@ def lookup_notification_mapping(thread_ts: str) -> dict[str, str] | None:
         return None
     try:
         with path.open("r") as fd:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+            _flock_sh(fd)
             try:
                 data = json.load(fd)
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _flock_un(fd)
     except (json.JSONDecodeError, OSError):
         return None
     entry = data.get(thread_ts)
@@ -111,7 +136,7 @@ def prune_old_entries(max_age_days: int = _MAX_AGE_DAYS) -> None:
         return
     try:
         with path.open("a+") as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _flock_ex(fd)
             try:
                 fd.seek(0)
                 raw = fd.read()
@@ -124,7 +149,7 @@ def prune_old_entries(max_age_days: int = _MAX_AGE_DAYS) -> None:
                     fd.write(json.dumps(data, ensure_ascii=False, indent=2))
                     fd.flush()
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _flock_un(fd)
     except OSError:
         logger.exception("Failed to prune notification mapping")
 

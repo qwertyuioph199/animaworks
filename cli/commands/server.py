@@ -79,6 +79,23 @@ def _is_process_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OSError:
+        # On Windows, os.kill(pid, 0) raises OSError because signal 0 is not
+        # a valid Windows signal. Use the Windows API via ctypes instead.
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            exit_code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            kernel32.CloseHandle(handle)
+            return bool(ok) and exit_code.value == STILL_ACTIVE
+        except Exception:
+            return True  # Assume alive on error
 
 
 def _find_server_pid_by_process() -> int | None:
@@ -89,10 +106,12 @@ def _find_server_pid_by_process() -> int | None:
 
     Returns the PID if found, or None.
     """
-    my_uid = os.getuid()
     proc = Path("/proc")
     if not proc.exists():
         return None
+    if not hasattr(os, "getuid"):
+        return None
+    my_uid = os.getuid()
 
     for entry in proc.iterdir():
         if not entry.name.isdigit():
@@ -185,10 +204,12 @@ def _kill_orphan_runners() -> int:
     from core.paths import get_data_dir
 
     data_prefix = str(get_data_dir())
-    my_uid = os.getuid()
     proc = Path("/proc")
     if not proc.exists():
         return 0
+    if not hasattr(os, "getuid"):
+        return 0
+    my_uid = os.getuid()
 
     killed = 0
     for entry in proc.iterdir():

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -19,6 +20,12 @@ from typing import Any, Callable, Awaitable, Union
 from core.exceptions import IPCConnectionError as IPCConnectionErr  # noqa: F401
 
 logger = logging.getLogger(__name__)
+
+# ── Platform flag ───────────────────────────────────────────────
+# asyncio.start_unix_server / open_unix_connection are not available on
+# Windows (ProactorEventLoop).  On Windows we use TCP loopback instead:
+# the "socket_path" file stores the assigned TCP port number as text.
+_IS_WINDOWS = sys.platform == "win32"
 
 # ── Constants ──────────────────────────────────────────────────
 IPC_BUFFER_LIMIT = 16 * 1024 * 1024  # 16MB — default asyncio limit is 64KB
@@ -155,17 +162,31 @@ class IPCServer:
         self.server: asyncio.Server | None = None
 
     async def start(self) -> None:
-        """Start the Unix socket server."""
-        # Remove stale socket file if exists
+        """Start the IPC server (Unix socket on POSIX, TCP loopback on Windows)."""
+        # Remove stale socket/port file if exists
         if self.socket_path.exists():
             self.socket_path.unlink()
 
-        self.server = await asyncio.start_unix_server(
-            self._handle_connection,
-            path=str(self.socket_path),
-            limit=IPC_BUFFER_LIMIT,
-        )
-        logger.info("IPC server started on %s", self.socket_path)
+        if _IS_WINDOWS:
+            # Windows: TCP loopback on a free port; write the port to socket_path
+            # so that process_handle._wait_for_socket() and IPCClient can find it.
+            self.server = await asyncio.start_server(
+                self._handle_connection,
+                host="127.0.0.1",
+                port=0,  # OS assigns a free port
+                limit=IPC_BUFFER_LIMIT,
+            )
+            port = self.server.sockets[0].getsockname()[1]
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+            self.socket_path.write_text(str(port), encoding="utf-8")
+            logger.info("IPC server started on 127.0.0.1:%d (port file: %s)", port, self.socket_path)
+        else:
+            self.server = await asyncio.start_unix_server(
+                self._handle_connection,
+                path=str(self.socket_path),
+                limit=IPC_BUFFER_LIMIT,
+            )
+            logger.info("IPC server started on %s", self.socket_path)
 
     @staticmethod
     async def _chunked_write(
@@ -277,6 +298,31 @@ class IPCClient:
     def __init__(self, socket_path: Path):
         self.socket_path = socket_path
 
+    async def _open_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a connection to the IPC server (platform-aware).
+
+        On Unix, connects to the Unix domain socket at socket_path.
+        On Windows, reads the TCP port from the socket_path file and
+        connects to 127.0.0.1:<port>.
+        """
+        if _IS_WINDOWS:
+            try:
+                port = int(self.socket_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f"Cannot read IPC port from {self.socket_path}: {e}") from e
+            try:
+                return await asyncio.open_connection("127.0.0.1", port, limit=IPC_BUFFER_LIMIT)
+            except (ConnectionRefusedError, OSError) as e:
+                raise RuntimeError(f"Not connected: {e}") from e
+        else:
+            try:
+                return await asyncio.open_unix_connection(
+                    path=str(self.socket_path),
+                    limit=IPC_BUFFER_LIMIT,
+                )
+            except (ConnectionRefusedError, FileNotFoundError, OSError) as e:
+                raise RuntimeError(f"Not connected: {e}") from e
+
     @staticmethod
     def _resolve_ipc_timeout() -> float:
         """Resolve IPC stream timeout from config, with fallback default."""
@@ -299,10 +345,7 @@ class IPCClient:
         opened inside :meth:`send_request` and :meth:`send_request_stream`.
         """
         async with asyncio.timeout(timeout):
-            reader, writer = await asyncio.open_unix_connection(
-                path=str(self.socket_path),
-                limit=IPC_BUFFER_LIMIT,
-            )
+            reader, writer = await self._open_connection()
             writer.close()
             await writer.wait_closed()
             logger.debug("IPC client connectivity verified: %s", self.socket_path)
@@ -333,12 +376,9 @@ class IPCClient:
 
         async with asyncio.timeout(timeout):
             try:
-                reader, writer = await asyncio.open_unix_connection(
-                    path=str(self.socket_path),
-                    limit=IPC_BUFFER_LIMIT,
-                )
-            except (ConnectionRefusedError, FileNotFoundError, OSError) as e:
-                raise RuntimeError(f"Not connected: {e}") from e
+                reader, writer = await self._open_connection()
+            except RuntimeError:
+                raise
 
             try:
                 writer.write(request_line.encode("utf-8"))
@@ -413,12 +453,9 @@ class IPCClient:
             self.socket_path, request.method, request.id,
         )
         try:
-            stream_reader, stream_writer = await asyncio.open_unix_connection(
-                path=str(self.socket_path),
-                limit=IPC_BUFFER_LIMIT,
-            )
-        except (ConnectionRefusedError, FileNotFoundError, OSError) as e:
-            raise RuntimeError(f"Not connected: {e}") from e
+            stream_reader, stream_writer = await self._open_connection()
+        except RuntimeError:
+            raise
 
         try:
             # Send request

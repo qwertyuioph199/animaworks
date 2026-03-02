@@ -16,12 +16,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import fcntl
 import json
 import logging
 import os
 import sys
 from pathlib import Path
+
+# fcntl is Unix-only; on Windows we use msvcrt for advisory file locking.
+if sys.platform != "win32":
+    import fcntl as _fcntl
+    _HAS_FCNTL = True
+else:
+    _fcntl = None  # type: ignore[assignment]
+    _HAS_FCNTL = False
 
 from core.time_utils import ensure_aware, now_jst
 
@@ -93,7 +100,15 @@ class AnimaRunner:
 
         self._lock_file = open(lock_path, "w")  # noqa: SIM115
         try:
-            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _HAS_FCNTL:
+                _fcntl.flock(self._lock_file, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            else:
+                # Windows: use msvcrt advisory lock on the first byte
+                import msvcrt as _msvcrt
+                self._lock_file.write("\n")
+                self._lock_file.flush()
+                self._lock_file.seek(0)
+                _msvcrt.locking(self._lock_file.fileno(), _msvcrt.LK_NBLCK, 1)
         except OSError:
             existing_pid = pid_path.read_text().strip() if pid_path.exists() else "unknown"
             logger.error(
@@ -354,7 +369,7 @@ class AnimaRunner:
         event = {"event": event_type, "data": data}
         tmp = events_dir / f".{filename}"
         tmp.write_text(json.dumps(event, default=str, ensure_ascii=False), encoding="utf-8")
-        tmp.rename(events_dir / filename)  # Atomic rename
+        tmp.replace(events_dir / filename)  # Atomic rename (replace works on Windows too)
 
     # ── IPC Handlers ──────────────────────────────────────────────
 
@@ -578,7 +593,15 @@ class AnimaRunner:
                 pid_path = self.shared_dir.parent / "run" / "animas" / f"{self.anima_name}.pid"
                 if pid_path.exists():
                     pid_path.unlink(missing_ok=True)
-                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+                if _HAS_FCNTL:
+                    _fcntl.flock(self._lock_file, _fcntl.LOCK_UN)
+                else:
+                    import msvcrt as _msvcrt
+                    try:
+                        self._lock_file.seek(0)
+                        _msvcrt.locking(self._lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
                 self._lock_file.close()
             except OSError:
                 logger.debug("Lock file cleanup error", exc_info=True)
@@ -682,7 +705,10 @@ def _install_signal_diagnostics(anima_name: str) -> None:
         )
         sys.exit(128 + signum)
 
-    for sig in (_sig.SIGTERM, _sig.SIGINT, _sig.SIGHUP):
+    _sigs = [_sig.SIGTERM, _sig.SIGINT]
+    if hasattr(_sig, "SIGHUP"):
+        _sigs.append(_sig.SIGHUP)
+    for sig in _sigs:
         _sig.signal(sig, _handler)
 
 

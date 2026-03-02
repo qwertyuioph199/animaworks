@@ -243,7 +243,7 @@ class StreamingJournal:
             if not path.exists() and session_type == "chat":
                 legacy = anima_dir / "shortterm" / "streaming_journal.jsonl"
                 if legacy.exists():
-                    legacy.rename(path)
+                    legacy.replace(path)
                     logger.info("Migrated legacy journal: %s -> %s", legacy, path)
         if not path.exists():
             return None

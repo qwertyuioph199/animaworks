@@ -570,7 +570,7 @@ def migrate_person_to_anima(data_dir: Path) -> None:
     new_dir = data_dir / _NEW_DIR_NAME
     if old_dir.exists() and not new_dir.exists():
         try:
-            old_dir.rename(new_dir)
+            old_dir.replace(new_dir)
             logger.info("Renamed directory: %s -> %s", old_dir, new_dir)
         except OSError as exc:
             logger.warning(
@@ -582,7 +582,7 @@ def migrate_person_to_anima(data_dir: Path) -> None:
     log_new_dir = data_dir / "logs" / _NEW_DIR_NAME
     if log_old_dir.exists() and not log_new_dir.exists():
         try:
-            log_old_dir.rename(log_new_dir)
+            log_old_dir.replace(log_new_dir)
             logger.info(
                 "Renamed log directory: %s -> %s",
                 log_old_dir,

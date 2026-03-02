@@ -190,23 +190,87 @@ class ProcessSupervisor(HealthMixin, ReconcileMixin, SchedulerMixin):
             anima_name = pid_file.stem
             try:
                 pid = int(pid_file.read_text().strip())
-                os.kill(pid, 0)  # check if alive
-                logger.warning(
-                    "Killing zombie runner: %s (pid=%d)", anima_name, pid,
-                )
+                if self._is_pid_alive(pid):
+                    logger.warning(
+                        "Killing zombie runner: %s (pid=%d)", anima_name, pid,
+                    )
+                    self._terminate_pid(pid)
                 try:
-                    os.kill(pid, _signal.SIGTERM)
+                    pid_file.unlink(missing_ok=True)
                 except OSError:
                     pass
-                pid_file.unlink(missing_ok=True)
-            except (ValueError, ProcessLookupError):
-                pid_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except (ValueError, OSError):
+                try:
+                    pid_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # Give terminated processes a moment to release file handles.
+        # On Windows, lock files cannot be deleted while held by another process.
+        import time as _time
+        _time.sleep(0.5)
 
         # Also clean up stale lock files
         for lock_file in pid_dir.glob("*.lock"):
-            lock_file.unlink(missing_ok=True)
+            try:
+                lock_file.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows: lock file still held by a running process.
+                # Log and continue — the new subprocess will acquire the lock
+                # once the old process releases it.
+                logger.warning(
+                    "Cannot remove stale lock file (held by process): %s",
+                    lock_file,
+                )
+            except OSError as exc:
+                logger.debug("Cannot remove lock file %s: %s", lock_file, exc)
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        """Check if a process is alive (cross-platform)."""
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True  # process exists but we lack permission to signal it
+        except OSError:
+            # On Windows, os.kill(pid, 0) raises OSError; fall back to ctypes.
+            try:
+                import ctypes
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                STILL_ACTIVE = 259
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+                )
+                if not handle:
+                    return False
+                exit_code = ctypes.c_ulong()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                kernel32.CloseHandle(handle)
+                return bool(ok) and exit_code.value == STILL_ACTIVE
+            except Exception:
+                return False
+
+    @staticmethod
+    def _terminate_pid(pid: int) -> None:
+        """Terminate a process by PID (cross-platform)."""
+        try:
+            os.kill(pid, _signal.SIGTERM)
+        except (OSError, AttributeError):
+            # On Windows, fall back to TerminateProcess via ctypes.
+            try:
+                import ctypes
+                PROCESS_TERMINATE = 0x0001
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                if handle:
+                    kernel32.TerminateProcess(handle, 1)
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                pass
 
     async def start_anima(self, anima_name: str) -> None:
         """Start a single Anima process.

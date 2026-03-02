@@ -14,6 +14,7 @@ import os
 import signal as _signal
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -118,7 +119,7 @@ class ProcessHandle:
             "--socket-path", str(self.socket_path),
             "--animas-dir", str(self.animas_dir),
             "--shared-dir", str(self.shared_dir),
-            "--log-dir", str(self.log_dir) if self.log_dir else "/tmp"
+            "--log-dir", str(self.log_dir) if self.log_dir else tempfile.gettempdir()
         ]
 
         logger.info("Starting process: %s", self.anima_name)
@@ -450,7 +451,7 @@ class ProcessHandle:
             try:
                 try:
                     os.killpg(os.getpgid(self.process.pid), _signal.SIGTERM)
-                except OSError:
+                except (OSError, AttributeError):
                     self.process.terminate()
                 async with asyncio.timeout(timeout / 2):
                     while self.process.poll() is None:
@@ -476,7 +477,7 @@ class ProcessHandle:
         logger.warning("Killing process: %s (PID %s)", self.anima_name, self.process.pid)
         try:
             os.killpg(os.getpgid(self.process.pid), _signal.SIGKILL)
-        except OSError:
+        except (OSError, AttributeError):
             self.process.kill()
         await asyncio.get_running_loop().run_in_executor(None, self.process.wait)
         self.stats.exit_code = self.process.returncode
@@ -493,14 +494,14 @@ class ProcessHandle:
             )
             try:
                 os.killpg(os.getpgid(self.process.pid), _signal.SIGTERM)
-            except OSError:
+            except (OSError, AttributeError):
                 self.process.terminate()
             try:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(os.getpgid(self.process.pid), _signal.SIGKILL)
-                except OSError:
+                except (OSError, AttributeError):
                     self.process.kill()
                 self.process.wait()
 

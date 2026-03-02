@@ -217,7 +217,7 @@ class ShortTermMemory:
             if legacy_file.exists():
                 dest = self.shortterm_dir / name
                 if not dest.exists():
-                    legacy_file.rename(dest)
+                    legacy_file.replace(dest)
                     logger.info(
                         "Migrated legacy shortterm file: %s -> %s",
                         legacy_file, dest,
@@ -226,14 +226,14 @@ class ShortTermMemory:
         legacy_archive = legacy_dir / "archive"
         new_archive = self.shortterm_dir / "archive"
         if legacy_archive.exists() and not new_archive.exists():
-            legacy_archive.rename(new_archive)
+            legacy_archive.replace(new_archive)
             logger.info("Migrated legacy shortterm archive directory")
         elif legacy_archive.exists() and new_archive.exists():
             # Move individual files from legacy archive to new archive
             for f in legacy_archive.iterdir():
                 dest = new_archive / f.name
                 if not dest.exists():
-                    f.rename(dest)
+                    f.replace(dest)
             # Remove legacy archive if empty
             if not any(legacy_archive.iterdir()):
                 legacy_archive.rmdir()
@@ -245,7 +245,7 @@ class ShortTermMemory:
         for suffix in (".json", ".md"):
             src = self.shortterm_dir / f"session_state{suffix}"
             if src.exists():
-                src.rename(self._archive_dir / f"{ts}{suffix}")
+                src.replace(self._archive_dir / f"{ts}{suffix}")
         self._prune_archive()
 
     def _prune_archive(self, max_files: int = 100) -> None:
